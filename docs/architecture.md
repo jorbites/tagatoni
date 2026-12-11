@@ -14,6 +14,7 @@ Tagatoni is a background daemon designed to automatically audit recipes posted i
 - **Nutritional Information (per serving)**: `protein` (g), `carbohydrates` (g), `fat` (g), `saturatedFat` (g), `fiber` (g), `sugar` (g), and `sodium` (mg).
 - **Dietary & Lifestyle Tags**: Multi-label canonical classification across eating styles (`vegan`, `vegetarian`, `pescatarian`, `mediterranean`, `halal`, `kosher`) and practical cooking tags (`meal-prep`, `budget-friendly`, `one-pot`, `comfort-food`, `kid-friendly`, `spicy`).
 - **Allergens (EU-14)**: Canonical EU-14 allergen detection (`gluten`, `crustaceans`, `eggs`, `fish`, `peanuts`, `soy`, `milk`, `nuts`, `celery`, `mustard`, `sesame`, `sulphites`, `lupin`, `molluscs`), covering both direct and implicit/composite ingredients.
+- **Meal Planning Types (`mealTypes`)**: Multi-label meal slot classification (`breakfast`, `lunch`, `snack`, `dinner`) calibrated for Mediterranean/Spanish/Catalan eating habits (`es`/`ca`/`en`), returning `[]` for non-meal standalone components (sauces, condiments, base doughs).
 - **Gantt Table**: A visual cooking-flow matrix organizing ingredients as rows and cooking actions as column spans.
 
 ---
@@ -44,7 +45,7 @@ graph TD
 
 ### MongoDB (Core Data Store)
 Tagatoni reads recipes directly from Jorbites' primary MongoDB store.
-- **Query**: Searches for recipes where any managed field (`calories`, `recipeCuisine`, `recipeYield`, `ganttTable`, `difficulty`, `protein`, `carbohydrates`, `fat`, `saturatedFat`, `fiber`, `sugar`, `sodium`, `dietaryTags`, or `allergens`) is missing/null, while excluding locked `error` IDs via `_id: { $nin: excluded_ids }`.
+- **Query**: Searches for recipes where any managed field (`calories`, `recipeCuisine`, `recipeYield`, `ganttTable`, `difficulty`, `protein`, `carbohydrates`, `fat`, `saturatedFat`, `fiber`, `sugar`, `sodium`, `dietaryTags`, `allergens`, or `mealTypes`) is missing/null, while excluding locked `error` IDs via `_id: { $nin: excluded_ids }`.
 - **Update**: Enriches the document using the `$set` operator. Only fields that were missing in the original document are set; existing non-null fields are preserved and never overwritten.
 
 ### Turso (Audit & State Preservation)
@@ -76,8 +77,8 @@ To keep the audit process robust, scalable, and independent of MongoDB query lim
 Tagatoni uses the **Interactions API** (`/v1beta/interactions`) to obtain structured output representing the metadata.
 - **Dynamic Prompt & Partial Field Auditing**: Tagatoni checks which specific fields are missing for the recipe and dynamically generates a prompt requesting only those missing fields. Existing metadata (`minutes`, `method`, `calories`, `recipeYield`) is included as read-only context so newly estimated macros remain mathematically consistent with existing calories and yield.
 - **Thinking Configuration**: The agent specifies `"thinking_level": "minimal"` to match free-tier guidelines.
-- **Output Constraints**: A dynamically constructed JSON schema guarantees that the model returns only the JSON structure for the requested missing fields, enforcing strict enum lists for `recipeCuisine`, `difficulty`, and `dietaryTags`.
-- **Validation & Sanitization**: Before updating MongoDB, Tagatoni verifies that all requested fields are present and valid (non-negative integers for nutrition, positive yield, allowed enums for cuisine/difficulty, deduplicated allowed values for `dietaryTags`).
+- **Output Constraints**: A dynamically constructed JSON schema guarantees that the model returns only the JSON structure for the requested missing fields, enforcing strict enum lists for `recipeCuisine`, `difficulty`, `dietaryTags`, `allergens`, and `mealTypes`.
+- **Validation & Sanitization**: Before updating MongoDB, Tagatoni verifies that all requested fields are present and valid (non-negative integers for nutrition, positive yield, allowed enums for cuisine/difficulty, deduplicated allowed values for `dietaryTags`, `allergens`, and `mealTypes`).
 
 ---
 
