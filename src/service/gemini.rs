@@ -38,6 +38,8 @@ pub const ALLOWED_ALLERGENS: &[&str] = &[
     "molluscs",
 ];
 
+pub const ALLOWED_MEAL_TYPES: &[&str] = &["breakfast", "lunch", "snack", "dinner"];
+
 pub const ALLOWED_CUISINES: &[&str] = &[
     "Spanish",
     "Catalan",
@@ -128,6 +130,8 @@ pub struct AuditResult {
     #[serde(rename = "dietaryTags")]
     pub dietary_tags: Option<Vec<String>>,
     pub allergens: Option<Vec<String>>,
+    #[serde(rename = "mealTypes")]
+    pub meal_types: Option<Vec<String>>,
 }
 
 pub fn build_prompt_and_schema(recipe: &Recipe) -> (String, Value) {
@@ -145,6 +149,7 @@ pub fn build_prompt_and_schema(recipe: &Recipe) -> (String, Value) {
     let need_sodium = recipe.sodium.is_none();
     let need_dietary_tags = recipe.needs_dietary_tags();
     let need_allergens = recipe.needs_allergens();
+    let need_meal_types = recipe.needs_meal_types();
 
     let mut request_items = Vec::new();
 
@@ -269,6 +274,18 @@ pub fn build_prompt_and_schema(recipe: &Recipe) -> (String, Value) {
 - \"sulphites\": wine, cava, champagne, vinegar, sherry, vermouth, cider, dried apricots.
 - \"lupin\": lupin beans or lupin flour.
 - \"molluscs\": clams, mussels, oysters, squid, octopus, cuttlefish, scallops, cockles, snails.",
+            request_items.len() + 1
+        ));
+    }
+
+    if need_meal_types {
+        request_items.push(format!(
+            "{}. Meal planning types (array of applicable meal planning slots from the allowed enum list: \"breakfast\", \"lunch\", \"snack\", \"dinner\"; return [] for non-meal standalone components). Classify based on Mediterranean/Spanish/Catalan eating habits (recipes may be in Spanish, Catalan, or English), where lunch is often the main hearty meal and dinner can be lighter (soups, salads, omelettes, grilled fish, sandwiches):
+- \"breakfast\": morning-appropriate dishes (oats, porridge, eggs, toast, pancakes, waffles, smoothies, pastries, yogurt bowls, sweet/savory morning dishes).
+- \"lunch\": midday main meals (hearty stews, rice/paella, pasta, legumes, roasted meats, salads, grain bowls, savory mains).
+- \"dinner\": evening meals — tag most savory mains as [\"lunch\", \"dinner\"] when they naturally fit both, and lighter evening dishes (soups, vegetable creams, salads, omelettes, grilled fish/vegetables, sandwiches/toasts) as \"dinner\" or [\"lunch\", \"dinner\"].
+- \"snack\": light, portable, or small-bite items (merienda/berenar, energy balls, fruit/yogurt bowls, muffins, bars, hummus/dips, small pastries, light bites) — often alongside \"breakfast\" or \"dinner\" when appropriate.
+- Return [] for non-meal items such as pure sauces, dressings, condiments, spice blends, broths/stocks, or standalone base doughs.",
             request_items.len() + 1
         ));
     }
@@ -451,6 +468,18 @@ Return object structure:
         required.push("allergens");
     }
 
+    if need_meal_types {
+        properties["mealTypes"] = json!({
+            "type": "array",
+            "items": {
+                "type": "string",
+                "enum": ALLOWED_MEAL_TYPES
+            }
+        });
+        property_ordering.push("mealTypes");
+        required.push("mealTypes");
+    }
+
     if need_gantt {
         properties["ganttTable"] = json!({
             "type": "object",
@@ -549,6 +578,9 @@ pub fn validate_and_sanitize_result(
     if recipe.needs_allergens() && result.allergens.is_none() {
         return Err("Missing required field in Gemini output: allergens".to_string());
     }
+    if recipe.needs_meal_types() && result.meal_types.is_none() {
+        return Err("Missing required field in Gemini output: mealTypes".to_string());
+    }
     if recipe.gantt_table.is_none() && result.gantt_table.is_none() {
         return Err("Missing required field in Gemini output: ganttTable".to_string());
     }
@@ -606,6 +638,16 @@ pub fn validate_and_sanitize_result(
             .filter(|a| seen.insert(a.clone()))
             .collect();
         result.allergens = Some(sanitized);
+    }
+
+    if let Some(meal_types) = result.meal_types.take() {
+        let mut seen = HashSet::new();
+        let sanitized: Vec<String> = meal_types
+            .into_iter()
+            .filter(|m| ALLOWED_MEAL_TYPES.contains(&m.as_str()))
+            .filter(|m| seen.insert(m.clone()))
+            .collect();
+        result.meal_types = Some(sanitized);
     }
 
     Ok(result)
@@ -733,6 +775,7 @@ mod tests {
             sodium: Some(750),
             dietary_tags: Some(vec!["mediterranean".to_string()]),
             allergens: Some(vec!["crustaceans".to_string()]),
+            meal_types: Some(vec!["lunch".to_string()]),
         }
     }
 
@@ -795,7 +838,8 @@ mod tests {
             "sugar": 4,
             "sodium": 480,
             "dietaryTags": ["mediterranean", "one-pot"],
-            "allergens": ["gluten", "milk"]
+            "allergens": ["gluten", "milk"],
+            "mealTypes": ["lunch", "dinner"]
         }"#;
         let result: AuditResult = serde_json::from_str(raw_json).unwrap();
         assert_eq!(result.difficulty, Some("Easy".to_string()));
@@ -813,6 +857,10 @@ mod tests {
         assert_eq!(
             result.allergens,
             Some(vec!["gluten".to_string(), "milk".to_string()])
+        );
+        assert_eq!(
+            result.meal_types,
+            Some(vec!["lunch".to_string(), "dinner".to_string()])
         );
         assert_eq!(result.calories, None);
         assert_eq!(result.gantt_table, None);
@@ -862,6 +910,7 @@ mod tests {
             sodium: None,
             dietary_tags: None,
             allergens: None,
+            meal_types: None,
         };
 
         let (prompt, schema) = build_prompt_and_schema(&recipe);
@@ -878,9 +927,9 @@ mod tests {
         assert!(schema["properties"].get("recipeYield").is_none());
         assert!(schema["properties"].get("ganttTable").is_none());
 
-        // Should request all 10 new fields
+        // Should request all 11 new fields
         let req_array = schema["required"].as_array().unwrap();
-        assert_eq!(req_array.len(), 10);
+        assert_eq!(req_array.len(), 11);
         for key in [
             "difficulty",
             "protein",
@@ -892,6 +941,7 @@ mod tests {
             "sodium",
             "dietaryTags",
             "allergens",
+            "mealTypes",
         ] {
             assert!(
                 schema["properties"].get(key).is_some(),
@@ -926,11 +976,29 @@ mod tests {
             sodium: None,
             dietary_tags: Some(vec![]), // simulates Prisma default on newly created recipe
             allergens: Some(vec![]),    // simulates Prisma default on newly created recipe
+            meal_types: Some(vec![]),   // simulates Prisma default on newly created recipe
         };
 
         let (_prompt, schema) = build_prompt_and_schema(&recipe);
         let req_array = schema["required"].as_array().unwrap();
-        assert_eq!(req_array.len(), 14);
+        assert_eq!(req_array.len(), 15);
+    }
+
+    #[test]
+    fn test_build_prompt_and_schema_meal_types_only_backfill() {
+        let mut recipe = make_full_recipe();
+        recipe.meal_types = None;
+
+        let (prompt, schema) = build_prompt_and_schema(&recipe);
+        assert!(prompt.contains("Meal planning types"));
+        assert!(prompt.contains("Mediterranean/Spanish/Catalan"));
+        let req_array = schema["required"].as_array().unwrap();
+        assert_eq!(req_array.len(), 1);
+        assert_eq!(req_array[0], "mealTypes");
+        assert_eq!(
+            schema["properties"]["mealTypes"]["items"]["enum"],
+            json!(ALLOWED_MEAL_TYPES)
+        );
     }
 
     #[test]
@@ -939,6 +1007,7 @@ mod tests {
         recipe.difficulty = None;
         recipe.dietary_tags = None;
         recipe.allergens = None;
+        recipe.meal_types = None;
 
         let raw = AuditResult {
             difficulty: Some("Easy".to_string()),
@@ -954,6 +1023,12 @@ mod tests {
                 "gluten".to_string(),
                 "not-an-allergen".to_string(),
             ]),
+            meal_types: Some(vec![
+                "breakfast".to_string(),
+                "snack".to_string(),
+                "breakfast".to_string(),
+                "brunch".to_string(),
+            ]),
             ..Default::default()
         };
 
@@ -967,6 +1042,28 @@ mod tests {
             validated.allergens,
             Some(vec!["gluten".to_string(), "soy".to_string()])
         );
+        assert_eq!(
+            validated.meal_types,
+            Some(vec!["breakfast".to_string(), "snack".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_validate_and_sanitize_result_allows_empty_meal_types_and_rejects_missing() {
+        let mut recipe = make_full_recipe();
+        recipe.meal_types = None;
+
+        // Empty array is valid for sauces/condiments
+        let sauce_result = AuditResult {
+            meal_types: Some(vec![]),
+            ..Default::default()
+        };
+        let validated = validate_and_sanitize_result(&recipe, sauce_result).unwrap();
+        assert_eq!(validated.meal_types, Some(vec![]));
+
+        // Missing mealTypes when requested should fail
+        let missing = AuditResult::default();
+        assert!(validate_and_sanitize_result(&recipe, missing).is_err());
     }
 
     #[test]

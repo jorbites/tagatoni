@@ -55,6 +55,9 @@ pub fn build_set_document(result: &AuditResult) -> Result<mongodb::bson::Documen
     if let Some(ref allergens) = result.allergens {
         set_doc.insert("allergens", allergens);
     }
+    if let Some(ref meal_types) = result.meal_types {
+        set_doc.insert("mealTypes", meal_types);
+    }
     Ok(set_doc)
 }
 
@@ -88,7 +91,9 @@ pub fn build_missing_fields_filter(excluded_ids: &[ObjectId]) -> mongodb::bson::
             { "dietaryTags": { "$exists": false } },
             { "dietaryTags": null },
             { "allergens": { "$exists": false } },
-            { "allergens": null }
+            { "allergens": null },
+            { "mealTypes": { "$exists": false } },
+            { "mealTypes": null }
         ]
     };
 
@@ -168,6 +173,7 @@ mod tests {
             sodium: Some(650),
             dietary_tags: Some(vec!["vegetarian".to_string(), "comfort-food".to_string()]),
             allergens: Some(vec!["gluten".to_string(), "milk".to_string()]),
+            meal_types: Some(vec!["lunch".to_string(), "dinner".to_string()]),
         };
 
         let doc = build_set_document(&result).unwrap();
@@ -185,7 +191,8 @@ mod tests {
         assert_eq!(doc.get_i32("sodium").unwrap(), 650);
         assert_eq!(doc.get_array("dietaryTags").unwrap().len(), 2);
         assert_eq!(doc.get_array("allergens").unwrap().len(), 2);
-        assert_eq!(doc.len(), 14);
+        assert_eq!(doc.get_array("mealTypes").unwrap().len(), 2);
+        assert_eq!(doc.len(), 15);
     }
 
     #[test]
@@ -201,6 +208,7 @@ mod tests {
             sodium: Some(320),
             dietary_tags: Some(vec![]),
             allergens: Some(vec![]),
+            meal_types: Some(vec![]),
             ..Default::default()
         };
 
@@ -214,7 +222,8 @@ mod tests {
         assert_eq!(doc.get_i32("sugar").unwrap(), 0);
         assert!(doc.get_array("dietaryTags").unwrap().is_empty());
         assert!(doc.get_array("allergens").unwrap().is_empty());
-        assert_eq!(doc.len(), 10);
+        assert!(doc.get_array("mealTypes").unwrap().is_empty());
+        assert_eq!(doc.len(), 11);
     }
 
     #[test]
@@ -227,7 +236,7 @@ mod tests {
     fn test_build_missing_fields_filter_with_and_without_exclusions() {
         let filter_no_exclusions = build_missing_fields_filter(&[]);
         assert!(filter_no_exclusions.get("_id").is_none());
-        assert!(filter_no_exclusions.get_array("$or").unwrap().len() >= 28);
+        assert!(filter_no_exclusions.get_array("$or").unwrap().len() >= 30);
 
         let oid = ObjectId::new();
         let filter_with_exclusions = build_missing_fields_filter(&[oid]);
