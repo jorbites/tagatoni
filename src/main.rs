@@ -2,9 +2,13 @@ mod logging;
 mod model;
 mod service;
 
+use chrono::Utc;
 use dotenv::dotenv;
 use mongodb::{bson::oid::ObjectId, options::ClientOptions, Client};
-use service::gemini::GeminiService;
+use service::gemini::{
+    compute_rate_limit_wait, format_duration, GeminiError, GeminiService,
+    DEFAULT_RATE_LIMIT_FALLBACK_HOURS, RATE_LIMIT_BUFFER_SECS,
+};
 use service::mailer::MailerService;
 use service::mongo::MongoService;
 use service::turso::TursoService;
@@ -45,6 +49,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(24);
+
+    let rate_limit_fallback_sleep_hours = env::var("RATE_LIMIT_FALLBACK_SLEEP_HOURS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_RATE_LIMIT_FALLBACK_HOURS);
 
     info!("Connecting to MongoDB...");
     let mongo_options = ClientOptions::parse(&mongodb_uri).await?;
@@ -146,8 +155,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        // 5. Call Gemini Interactions API with exponential backoff for transient errors
+        // 5. Call Gemini Interactions API with exponential backoff for transient errors.
+        // On HTTP 429 (rate limit / daily quota exceeded), pause the whole loop until the
+        // quota resets instead of retrying immediately, marking recipes as errored, or
+        // sending per-recipe error alerts.
         let mut gemini_result = None;
+        let mut rate_limit_wait: Option<Duration> = None;
         let mut last_error = String::new();
         let mut backoff_secs = 5;
         for attempt in 1..=3 {
@@ -156,7 +169,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     gemini_result = Some(res);
                     break;
                 }
-                Err(e) => {
+                Err(GeminiError::RateLimited {
+                    retry_after,
+                    message,
+                }) => {
+                    let wait = compute_rate_limit_wait(
+                        retry_after,
+                        rate_limit_fallback_sleep_hours,
+                        RATE_LIMIT_BUFFER_SECS,
+                    );
+                    warn!(
+                        "Gemini API rate limit (429) hit while processing recipe {} ({}): {}.",
+                        recipe_title, recipe_id_str, message
+                    );
+                    rate_limit_wait = Some(wait);
+                    break;
+                }
+                Err(GeminiError::Other(e)) => {
                     last_error = e.clone();
                     warn!(
                         "Gemini API attempt {} failed for recipe {}: {}.",
@@ -169,6 +198,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+        }
+
+        if let Some(wait) = rate_limit_wait {
+            let resume_at = Utc::now()
+                + chrono::Duration::from_std(wait).unwrap_or_else(|_| chrono::Duration::hours(24));
+            info!(
+                "Pausing audit loop for {} (resuming around {}) due to Gemini API rate limit. Recipe {} will not be marked as error.",
+                format_duration(wait),
+                resume_at.to_rfc3339(),
+                recipe_id_str
+            );
+            tokio::time::sleep(wait).await;
+            continue;
         }
 
         let audit_result = match gemini_result {

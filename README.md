@@ -16,6 +16,7 @@ See the [Tagatoni Architecture and System Design](./docs/architecture.md) and th
 - **Fail-Safe & Resilient**:
   - Automatically catches all errors (network, parsing, database issues) without panicking.
   - Implements **exponential backoff** for transient API errors (retries up to 3 times per recipe call).
+  - Handles **HTTP 429 rate limits** gracefully by pausing the audit loop until the quota resets (using Gemini's retry hint or falling back to 24 hours) without marking recipes as errored or spamming alert emails.
   - Errored recipes are marked for retry after a configurable cooldown (default: `24` hours).
 - **Alert Notifications**: Supports optional **SMTP email notifications** if a recipe fails to audit after exhausting all retry counts.
 - **Efficient Querying**: Only processes recipes with missing fields in MongoDB.

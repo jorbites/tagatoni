@@ -84,6 +84,7 @@ Tagatoni uses the **Interactions API** (`/v1beta/interactions`) to obtain struct
 
 ## 5. Resilience & Fault Tolerance
 
-- **Exponential Backoff**: If the Gemini API returns a rate limit or HTTP error, the client retries up to 3 times per recipe (5s, 10s backoff intervals).
+- **Rate-Limit Pause (`429 Too Many Requests`)**: When the Gemini API returns HTTP `429` (such as exhausting the Free Tier daily request quota), Tagatoni immediately breaks out of the retry loop without marking the recipe as `error` or sending an alert email, parses the server's retry duration (`Retry-After` header, `retryDelay`, or `"Please retry in ..."` body hint) plus a 60s safety buffer (or falls back to `24` hours via `RATE_LIMIT_FALLBACK_SLEEP_HOURS`), and pauses the entire audit loop until the quota resets.
+- **Exponential Backoff**: If the Gemini API returns a transient non-429 error (such as `503 Service Unavailable` or network issues), the client retries up to 3 times per recipe (5s, 10s backoff intervals).
 - **Error Cooldown & Retries**: When a recipe fails after all backoff retries, it is marked as `error` in Turso and excluded via `$nin` during its `24`-hour cooldown so it cannot stall remaining recipes. It will be retried up to `3` times before being permanently locked.
 - **SMTP Notification**: When a recipe exhausts all retries, the agent sends an alert email containing the error reason and recipe details, helping administrators troubleshoot issues.

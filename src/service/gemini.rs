@@ -1,8 +1,217 @@
 use crate::model::recipe::Recipe;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::fmt;
 use std::time::Duration;
+
+pub const RATE_LIMIT_BUFFER_SECS: u64 = 60;
+pub const DEFAULT_RATE_LIMIT_FALLBACK_HOURS: u64 = 24;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GeminiError {
+    /// HTTP 429 Too Many Requests.
+    RateLimited {
+        /// Wait duration parsed from `Retry-After` header or error body, if present.
+        retry_after: Option<Duration>,
+        /// Full error message for logging.
+        message: String,
+    },
+    /// Any other HTTP, network, parsing, or validation error.
+    Other(String),
+}
+
+impl fmt::Display for GeminiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GeminiError::RateLimited { message, .. } => write!(f, "{}", message),
+            GeminiError::Other(message) => write!(f, "{}", message),
+        }
+    }
+}
+
+impl std::error::Error for GeminiError {}
+
+/// Parses an HTTP `Retry-After` header value (either integer seconds or an RFC 2822 HTTP-date).
+pub fn parse_retry_after_header(value: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return if secs > 0 {
+            Some(Duration::from_secs(secs))
+        } else {
+            None
+        };
+    }
+
+    if let Ok(target) = DateTime::parse_from_rfc2822(trimmed) {
+        let diff = target.with_timezone(&Utc).signed_duration_since(now);
+        if let Ok(std_dur) = diff.to_std() {
+            if !std_dur.is_zero() {
+                return Some(std_dur);
+            }
+        }
+    }
+
+    None
+}
+
+/// Parses a leading duration expression such as `"15h9m56s"`, `"15h 9m 56s"`, `"54596.5s"`,
+/// `"1d2h30m"`, or `"500ms"` into a `Duration` (rounded up to whole seconds).
+pub fn parse_duration_prefix(input: &str) -> Option<Duration> {
+    let bytes = input.as_bytes();
+    let mut pos = 0;
+
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+
+    let mut total_secs = 0.0_f64;
+    let mut parsed_any = false;
+
+    while pos < bytes.len() {
+        let mut cursor = pos;
+        if parsed_any {
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+        }
+
+        if cursor >= bytes.len() || !bytes[cursor].is_ascii_digit() {
+            break;
+        }
+
+        let num_start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor < bytes.len() && bytes[cursor] == b'.' {
+            let dot_pos = cursor;
+            cursor += 1;
+            if cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                    cursor += 1;
+                }
+            } else {
+                cursor = dot_pos;
+            }
+        }
+
+        let num_str = &input[num_start..cursor];
+        let val: f64 = match num_str.parse::<f64>() {
+            Ok(v) if v.is_finite() && v >= 0.0 => v,
+            _ => break,
+        };
+
+        let unit_start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_alphabetic() {
+            cursor += 1;
+        }
+
+        if unit_start == cursor {
+            break;
+        }
+
+        let unit = input[unit_start..cursor].to_ascii_lowercase();
+        let multiplier = match unit.as_str() {
+            "d" | "day" | "days" => 86_400.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+            "ms" => 0.001,
+            _ => break,
+        };
+
+        total_secs += val * multiplier;
+        parsed_any = true;
+        pos = cursor;
+    }
+
+    if !parsed_any || total_secs <= 0.0 || !total_secs.is_finite() {
+        return None;
+    }
+
+    Some(Duration::from_secs(total_secs.ceil() as u64))
+}
+
+fn parse_retry_in_text(text: &str) -> Option<Duration> {
+    let lower = text.to_ascii_lowercase();
+    for needle in ["retry in ", "try again in "] {
+        if let Some(idx) = lower.find(needle) {
+            let after = &text[idx + needle.len()..];
+            if let Some(dur) = parse_duration_prefix(after) {
+                return Some(dur);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a retry duration from a Gemini API 429 error body, supporting both
+/// `"Please retry in <duration>"` messages and Google RPC `RetryInfo.retryDelay`.
+pub fn parse_retry_after_from_body(body: &str) -> Option<Duration> {
+    if let Ok(json_val) = serde_json::from_str::<Value>(body) {
+        if let Some(details) = json_val
+            .get("error")
+            .and_then(|e| e.get("details"))
+            .and_then(|d| d.as_array())
+        {
+            for detail in details {
+                if let Some(delay) = detail.get("retryDelay").and_then(|v| v.as_str()) {
+                    if let Some(dur) = parse_duration_prefix(delay) {
+                        return Some(dur);
+                    }
+                }
+            }
+        }
+
+        if let Some(msg) = json_val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+        {
+            if let Some(dur) = parse_retry_in_text(msg) {
+                return Some(dur);
+            }
+        }
+    }
+
+    parse_retry_in_text(body)
+}
+
+/// Computes the total sleep duration after a 429 rate-limit response.
+/// Uses the server-provided `retry_after` plus a safety buffer when available,
+/// otherwise falls back to `fallback_hours` (default 24h, waiting until the next day).
+pub fn compute_rate_limit_wait(
+    retry_after: Option<Duration>,
+    fallback_hours: u64,
+    buffer_secs: u64,
+) -> Duration {
+    match retry_after {
+        Some(d) if !d.is_zero() => d.saturating_add(Duration::from_secs(buffer_secs)),
+        _ => Duration::from_secs(fallback_hours.max(1).saturating_mul(3_600)),
+    }
+}
+
+/// Formats a `Duration` as a concise human-readable string (e.g., `"15h 10m 56s"`).
+pub fn format_duration(duration: Duration) -> String {
+    let total_secs = duration.as_secs();
+    let hours = total_secs / 3_600;
+    let minutes = (total_secs % 3_600) / 60;
+    let secs = total_secs % 60;
+
+    if hours > 0 {
+        format!("{}h {}m {}s", hours, minutes, secs)
+    } else if minutes > 0 {
+        format!("{}m {}s", minutes, secs)
+    } else {
+        format!("{}s", secs)
+    }
+}
 
 pub const ALLOWED_DIFFICULTIES: &[&str] = &["Easy", "Medium", "Hard"];
 
@@ -664,7 +873,7 @@ impl GeminiService {
     }
 
     /// Calls the Gemini Interactions API to audit a recipe and extract missing metadata.
-    pub async fn audit_recipe(&self, recipe: &Recipe) -> Result<AuditResult, String> {
+    pub async fn audit_recipe(&self, recipe: &Recipe) -> Result<AuditResult, GeminiError> {
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/interactions?key={}",
             self.api_key
@@ -694,35 +903,57 @@ impl GeminiService {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| format!("HTTP request error: {}", e))?;
+            .map_err(|e| GeminiError::Other(format!("HTTP request error: {}", e)))?;
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after_header = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| parse_retry_after_header(s, Utc::now()));
             let error_body = response.text().await.unwrap_or_default();
-            return Err(format!("Gemini API error ({}): {}", status, error_body));
+            let message = format!("Gemini API error ({}): {}", status, error_body);
+
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let retry_after_body = parse_retry_after_from_body(&error_body);
+                let retry_after = match (retry_after_header, retry_after_body) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                return Err(GeminiError::RateLimited {
+                    retry_after,
+                    message,
+                });
+            }
+
+            return Err(GeminiError::Other(message));
         }
 
-        let gemini_resp: GeminiResponse = response
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse Gemini response JSON: {}", e))?;
+        let gemini_resp: GeminiResponse = response.json().await.map_err(|e| {
+            GeminiError::Other(format!("Failed to parse Gemini response JSON: {}", e))
+        })?;
 
         let steps = gemini_resp
             .steps
-            .ok_or_else(|| "No steps found in Gemini response".to_string())?;
+            .ok_or_else(|| GeminiError::Other("No steps found in Gemini response".to_string()))?;
 
         let text_content = extract_text_from_steps(&steps).ok_or_else(|| {
-            "Could not find model output text in Gemini interaction steps".to_string()
-        })?;
-
-        let raw_result: AuditResult = serde_json::from_str(&text_content).map_err(|e| {
-            format!(
-                "Failed to deserialize model output JSON schema: {}. Raw text: {}",
-                e, text_content
+            GeminiError::Other(
+                "Could not find model output text in Gemini interaction steps".to_string(),
             )
         })?;
 
-        validate_and_sanitize_result(recipe, raw_result)
+        let raw_result: AuditResult = serde_json::from_str(&text_content).map_err(|e| {
+            GeminiError::Other(format!(
+                "Failed to deserialize model output JSON schema: {}. Raw text: {}",
+                e, text_content
+            ))
+        })?;
+
+        validate_and_sanitize_result(recipe, raw_result).map_err(GeminiError::Other)
     }
 }
 
@@ -1095,5 +1326,107 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_and_sanitize_result(&recipe, negative).is_err());
+    }
+
+    #[test]
+    fn test_parse_duration_prefix_variants() {
+        assert_eq!(
+            parse_duration_prefix("15h9m56s or upgrade your tier"),
+            Some(Duration::from_secs(15 * 3600 + 9 * 60 + 56))
+        );
+        assert_eq!(
+            parse_duration_prefix("15h 9m 56s."),
+            Some(Duration::from_secs(15 * 3600 + 9 * 60 + 56))
+        );
+        assert_eq!(
+            parse_duration_prefix("54596.2s"),
+            Some(Duration::from_secs(54597))
+        );
+        assert_eq!(
+            parse_duration_prefix("1d2h3m4s"),
+            Some(Duration::from_secs(86400 + 2 * 3600 + 3 * 60 + 4))
+        );
+        assert_eq!(parse_duration_prefix("42s"), Some(Duration::from_secs(42)));
+        assert_eq!(parse_duration_prefix("500ms"), Some(Duration::from_secs(1)));
+        assert_eq!(parse_duration_prefix("0s"), None);
+        assert_eq!(parse_duration_prefix("later"), None);
+        assert_eq!(parse_duration_prefix("12345"), None);
+    }
+
+    #[test]
+    fn test_parse_retry_after_from_body_daily_quota_message() {
+        let body = r#"{"error":{"message":"Rate limit exceeded for model gemini-3.5-flash-lite (limit: 500 requests per day on Free Tier). Please retry in 15h9m56s or upgrade your tier at https://aistudio.google.com/rate-limit.","code":"too_many_requests"}}"#;
+        assert_eq!(
+            parse_retry_after_from_body(body),
+            Some(Duration::from_secs(15 * 3600 + 9 * 60 + 56))
+        );
+    }
+
+    #[test]
+    fn test_parse_retry_after_from_body_rpc_retry_delay() {
+        let body = r#"{"error":{"code":429,"message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"54596s"}]}}"#;
+        assert_eq!(
+            parse_retry_after_from_body(body),
+            Some(Duration::from_secs(54596))
+        );
+    }
+
+    #[test]
+    fn test_parse_retry_after_from_body_no_hint() {
+        let body = r#"{"error":{"message":"Too many requests","code":"too_many_requests"}}"#;
+        assert_eq!(parse_retry_after_from_body(body), None);
+    }
+
+    #[test]
+    fn test_parse_retry_after_header_seconds_and_http_date() {
+        let now = DateTime::parse_from_rfc3339("2026-12-14T16:50:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        assert_eq!(
+            parse_retry_after_header("3600", now),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(parse_retry_after_header("0", now), None);
+        assert_eq!(
+            parse_retry_after_header("Tue, 15 Dec 2026 08:00:00 GMT", now),
+            Some(Duration::from_secs(15 * 3600 + 10 * 60))
+        );
+        // Past HTTP date returns None
+        assert_eq!(
+            parse_retry_after_header("Mon, 14 Dec 2026 15:00:00 GMT", now),
+            None
+        );
+    }
+
+    #[test]
+    fn test_compute_rate_limit_wait_with_hint_and_fallback() {
+        // With parsed retry_after, adds safety buffer
+        let hinted = compute_rate_limit_wait(
+            Some(Duration::from_secs(15 * 3600 + 9 * 60 + 56)),
+            24,
+            RATE_LIMIT_BUFFER_SECS,
+        );
+        assert_eq!(hinted, Duration::from_secs(15 * 3600 + 10 * 60 + 56));
+
+        // Without retry_after, falls back to next day (24h)
+        let fallback = compute_rate_limit_wait(None, 24, RATE_LIMIT_BUFFER_SECS);
+        assert_eq!(fallback, Duration::from_secs(24 * 3600));
+
+        // Zero duration also falls back to next day
+        let zero_fallback =
+            compute_rate_limit_wait(Some(Duration::ZERO), 24, RATE_LIMIT_BUFFER_SECS);
+        assert_eq!(zero_fallback, Duration::from_secs(24 * 3600));
+    }
+
+    #[test]
+    fn test_format_duration() {
+        assert_eq!(
+            format_duration(Duration::from_secs(15 * 3600 + 10 * 60 + 56)),
+            "15h 10m 56s"
+        );
+        assert_eq!(format_duration(Duration::from_secs(24 * 3600)), "24h 0m 0s");
+        assert_eq!(format_duration(Duration::from_secs(95)), "1m 35s");
+        assert_eq!(format_duration(Duration::from_secs(45)), "45s");
     }
 }
